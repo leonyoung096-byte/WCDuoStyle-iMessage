@@ -19,7 +19,7 @@ iMessage-style bubbles, transparent mini pills, location map fitting, long-messa
 
 - 设备 / Device：iPhone 16 Pro
 - 系统 / iOS：27.0.1
-- 微信 / WeChat：8.0.81（定制包，bundle id `com.tencent.xin2`）
+- 微信 / WeChat：8.0.81（定制包）
 - 签名 / Signing：全能签
 
 ## 安装 / Installation
