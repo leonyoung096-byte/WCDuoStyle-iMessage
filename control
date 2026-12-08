@@ -1,0 +1,8 @@
+Package: im.mjh.wcduostyle
+Name: WCDuoStyle
+Version: 1.3.0-fix58
+Architecture: iphoneos-arm64
+Description: 启用微信液态玻璃样式，iOS 26+ 走原生玻璃，低版本系统自动补齐仿液态玻璃，修正低系统渐隐黑底并修正安全区与角标。定制版：iMessage 风格气泡渲染、透明小胶囊、定位地图贴合、长消息切片、头像跟随尾巴、输入栏防卡高。
+Maintainer: Junhong
+Author: Junhong
+Section: Tweaks
