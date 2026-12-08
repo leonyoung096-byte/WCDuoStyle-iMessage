@@ -46,6 +46,12 @@ Output is a universal `arm64` + `arm64e` `.dylib` at `.theos/obj/WCDuoStyle.dyli
 >
 > The `before-package` step in the Makefile uses macOS-style `sed -i ''`, which errors on Linux during packaging; it can be ignored, the dylib itself builds fine.
 
+## 免责声明 / Disclaimer
+
+本插件仅供学习交流，使用风险自担，与腾讯、微信及上游作者无关；因使用导致的账号、数据问题，作者不承担责任。
+
+This plugin is for learning purposes only. Use at your own risk. Not affiliated with Tencent, WeChat, or the upstream author. The author is not responsible for any account or data issues arising from its use.
+
 ## 许可证 / License
 
 [MIT](LICENSE)
