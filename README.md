@@ -19,7 +19,7 @@ iMessage-style bubbles, transparent mini pills, location map fitting, long-messa
 
 - 设备 / Device：iPhone 16 Pro
 - 系统 / iOS：27.0.1
-- 微信 / WeChat：8.0.81（定制包）
+- 微信 / WeChat：8.0.81（定制包，bundle id `com.tencent.xin2`）
 - 签名 / Signing：全能签
 
 ## 安装 / Installation
@@ -51,6 +51,10 @@ Output is a universal `arm64` + `arm64e` `.dylib` at `.theos/obj/WCDuoStyle.dyli
 本插件仅供学习交流，使用风险自担，与腾讯、微信及上游作者无关；因使用导致的账号、数据问题，作者不承担责任。
 
 This plugin is for learning purposes only. Use at your own risk. Not affiliated with Tencent, WeChat, or the upstream author. The author is not responsible for any account or data issues arising from its use.
+
+**注意 / Note：** 不要在登录状态下用改动过的 bundle ID 短时间重复签名，会导致账号封禁。
+
+**Note:** Do not repeatedly re-sign with a modified bundle ID in a short time while logged in — it can get your account banned.
 
 ## 许可证 / License
 
