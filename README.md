@@ -24,9 +24,9 @@ iMessage-style bubbles, transparent mini pills, location map fitting, long-messa
 
 ## 安装 / Installation
 
-用全能签把构建出的 `.dylib` 注入到微信 8.0.81 的定制包中，或通过插件管理加载，重启微信后生效。已构建的 dylib 见 [Releases](../../releases)，当前定版为 `WCDuoStyle-1.3.0-fix118.dylib`。
+用全能签把构建出的 `.dylib` 注入到微信 8.0.81 的定制包中，或通过插件管理加载，重启微信后生效。已构建的 dylib 见 [Releases](../../releases)，当前定版为 `WCDuoStyle-1.3.0.dylib`。
 
-Inject the built `.dylib` into the customized WeChat 8.0.81 package with 全能签 (or load it via your plugin manager), then restart WeChat. Prebuilt dylib is in [Releases](../../releases); current build is `WCDuoStyle-1.3.0-fix118.dylib`.
+Inject the built `.dylib` into the customized WeChat 8.0.81 package with 全能签 (or load it via your plugin manager), then restart WeChat. Prebuilt dylib is in [Releases](../../releases); current build is `WCDuoStyle-1.3.0.dylib`.
 
 ## 更新 / Changelog
 

@@ -1598,7 +1598,7 @@ static unsigned WCDInstallBubbleHooks(void) {
     static BOOL bootLogged = NO;
     if (!bootLogged) {
         bootLogged = YES;
-        WCDLogImageRequest([NSString stringWithFormat:@"BOOT fix118 yyAsync=%@ setImage/layout/trait=%u contents=%u pills=%u",
+        WCDLogImageRequest([NSString stringWithFormat:@"BOOT 1.3.0 yyAsync=%@ setImage/layout/trait=%u contents=%u pills=%u",
             yyAsync ? @"yes" : @"NO", installed, contentsHook, pillHooks]);
     }
     return installed + contentsHook + pillHooks;
