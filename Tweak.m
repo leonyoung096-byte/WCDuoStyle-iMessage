@@ -5,6 +5,9 @@
 #import "RuntimeHook.h"
 #import "TopInsetMath.h"
 #include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/stat.h>
 
 static const NSInteger WCDFauxGlassTag = 0x57434447; // 'WCDG'
 
@@ -115,7 +118,41 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
 @property (nonatomic, strong) CAShapeLayer *borderLayer;
 @property (nonatomic, assign) CGFloat glassCornerRadius;
 @property (nonatomic, assign) BOOL usesNativeGlassEffect;
+@property (nonatomic, assign) BOOL strongBorder;
+@property (nonatomic, assign) BOOL hideBorder;
+@property (nonatomic, strong) CAGradientLayer *gradientBorderLayer;
 - (void)updateGlassAppearance;
+@end
+
+static BOOL WCDForceBlurNextGlass = NO;
+
+
+// fix96: WCPulse crash (crash_2612071041) is an unrecognized
+// +[UIColor colorFromHexString:] exception. Provide it.
+@interface UIColor (WCDHexColor)
++ (UIColor *)colorFromHexString:(NSString *)hex;
+@end
+@implementation UIColor (WCDHexColor)
++ (UIColor *)colorFromHexString:(NSString *)hex {
+    if (![hex isKindOfClass:NSString.class]) return UIColor.clearColor;
+    NSString *value = [[hex stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet]
+        stringByReplacingOccurrencesOfString:@"#" withString:@""];
+    unsigned long long rgb = 0;
+    if (![[NSScanner scannerWithString:value] scanHexLongLong:&rgb]) {
+        return UIColor.clearColor;
+    }
+    if (value.length == 8) {
+        return [UIColor colorWithRed:((rgb >> 24) & 0xFF) / 255.0
+                               green:((rgb >> 16) & 0xFF) / 255.0
+                                blue:((rgb >> 8) & 0xFF) / 255.0
+                               alpha:(rgb & 0xFF) / 255.0];
+    }
+    return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                           green:((rgb >> 8) & 0xFF) / 255.0
+                            blue:(rgb & 0xFF) / 255.0
+                           alpha:1];
+}
 @end
 
 @implementation WCDFauxGlassView
@@ -129,7 +166,12 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
         self.clipsToBounds = NO;
 
         UIVisualEffect *effect = nil;
-        if (!WCDIsBelowIOS26()) {
+        // fix76: UIGlassEffect renders solid black inside the menu
+        // overlay window (all backgrounds already transparent, debug
+        // 1797153956). Menu glass uses classic blur material instead.
+        BOOL forceBlur = WCDForceBlurNextGlass;
+        WCDForceBlurNextGlass = NO;
+        if (!forceBlur && !WCDIsBelowIOS26()) {
             Class nativeGlassCls = NSClassFromString(@"UIGlassEffect");
             if (nativeGlassCls) {
                 SEL factory = sel_registerName("effectWithStyle:");
@@ -142,8 +184,19 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
                 }
             }
         }
+        if (!effect && forceBlur && !WCDIsBelowIOS26()) {
+            // Native liquid glass, clear style (halfway slider look).
+            Class glassCls = NSClassFromString(@"UIGlassEffect");
+            SEL factory = sel_registerName("effectWithStyle:");
+            if (glassCls && [glassCls respondsToSelector:factory]) {
+                id glass = ((id (*)(id, SEL, NSInteger))objc_msgSend)(glassCls, factory, 1);
+                if ([glass isKindOfClass:UIVisualEffect.class]) effect = glass;
+            }
+        }
         if (!effect) {
-            effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
+            effect = [UIBlurEffect effectWithStyle:forceBlur
+                ? UIBlurEffectStyleSystemUltraThinMaterialDark
+                : UIBlurEffectStyleSystemUltraThinMaterial];
         }
 
         _blurView = [[UIVisualEffectView alloc] initWithEffect:effect];
@@ -208,7 +261,30 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
                                                         cornerRadius:radius];
         _borderLayer.frame = bounds;
         _borderLayer.path = path.CGPath;
-        _borderLayer.lineWidth = 1.0 / MAX(UIScreen.mainScreen.scale, 2.0);
+        _borderLayer.lineWidth = _strongBorder ? 1.0 : 1.0 / MAX(UIScreen.mainScreen.scale, 2.0);
+        if (_strongBorder) {
+            // Apple liquid-glass rim: specular gradient, bright at top,
+            // fading mid, soft return at bottom, masked to the outline.
+            if (!_gradientBorderLayer) {
+                _gradientBorderLayer = [CAGradientLayer layer];
+                _gradientBorderLayer.colors = @[
+                    (id)[UIColor colorWithWhite:1 alpha:0.14].CGColor,
+                    (id)[UIColor colorWithWhite:1 alpha:0.08].CGColor,
+                    (id)[UIColor colorWithWhite:1 alpha:0.06].CGColor];
+                _gradientBorderLayer.locations = @[@0, @0.45, @1];
+                _gradientBorderLayer.startPoint = CGPointMake(0.5, 0);
+                _gradientBorderLayer.endPoint = CGPointMake(0.5, 1);
+                [self.layer addSublayer:_gradientBorderLayer];
+            }
+            _gradientBorderLayer.frame = bounds;
+            CAShapeLayer *mask = [CAShapeLayer layer];
+            mask.path = path.CGPath;
+            mask.fillColor = UIColor.clearColor.CGColor;
+            mask.strokeColor = UIColor.whiteColor.CGColor;
+            mask.lineWidth = 1.0;
+            _gradientBorderLayer.mask = mask;
+            _borderLayer.strokeColor = UIColor.clearColor.CGColor;
+        }
 
         self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:bounds cornerRadius:radius].CGPath;
     }
@@ -223,9 +299,13 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
 - (void)updateGlassAppearance {
     if (_usesNativeGlassEffect) return;
     BOOL isDark = (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
-    _borderLayer.strokeColor = isDark
-        ? [UIColor colorWithWhite:1.0 alpha:0.20].CGColor
-        : [UIColor colorWithWhite:1.0 alpha:0.82].CGColor;
+    _borderLayer.hidden = _hideBorder;
+    if (_gradientBorderLayer) _gradientBorderLayer.hidden = _hideBorder;
+    _borderLayer.strokeColor = _strongBorder
+        ? [UIColor colorWithWhite:1.0 alpha:isDark ? 0.55 : 0.9].CGColor
+        : (isDark
+            ? [UIColor colorWithWhite:1.0 alpha:0.20].CGColor
+            : [UIColor colorWithWhite:1.0 alpha:0.82].CGColor);
     self.layer.shadowColor = UIColor.blackColor.CGColor;
     self.layer.shadowOpacity = isDark ? 0.28f : 0.08f;
     self.layer.shadowRadius = 7.0;
@@ -1214,11 +1294,142 @@ static void WCDHidePressedBubbleVariant(UIView *view) {
     }
 }
 
+// fix61/fix62: transfer / red-packet cards. The debug dump (1797149095)
+// shows red packet in WCPayC2CMessageCellView: container UIView 251x86
+// holding a YYAsyncImageView background 256x86 (card bitmap + tail) and
+// an inner card view 234.5x86 (WCPayWebImageView skin + overlay).
+// fix61 clipped background + inner view: left corners rounded, but the
+// card body's right edge sits inside the background frame (tail beyond
+// it), so right corners stayed square, and transfer did not round at
+// all (its cell class/structure may differ). fix62 masks the container
+// itself with a rounded-rect-plus-tail path (true bubble silhouette,
+// tail preserved) and also discovers any Pay cell view from the table
+// cell layout, logging its class once so transfer identifies itself.
+static IMP WCDOriginalPayCellLayout;
+static const char kWCDPayCardStyledKey;
+static const char kWCDPayCellViewKey;
+
+static void WCDStylePayCardViews(UIView *view, int *budget) {
+    if (!view || *budget <= 0) return;
+    (*budget)--;
+    CGSize size = view.bounds.size;
+    if (size.width > 200 && size.height > 56) {
+        NSString *name = NSStringFromClass(view.class);
+        BOOL isBackground = [name rangeOfString:@"YYAsyncImageView"].location != NSNotFound;
+        BOOL isInnerCard = NO;
+        if (!isBackground) {
+            for (UIView *sub in view.subviews) {
+                if ([NSStringFromClass(sub.class) rangeOfString:@"WCPayWebImageView"].location != NSNotFound) {
+                    isInnerCard = YES;
+                    break;
+                }
+            }
+        }
+        if (isBackground || isInnerCard) {
+            if (view.layer.cornerRadius != 18) view.layer.cornerRadius = 18;
+            view.layer.cornerCurve = kCACornerCurveContinuous;
+            view.clipsToBounds = YES;
+        }
+    }
+    for (UIView *sub in view.subviews) WCDStylePayCardViews(sub, budget);
+}
+
+static UIView *WCDFindPayContainer(UIView *cellView) {
+    UIView *best = nil;
+    CGFloat bestArea = 0;
+    for (UIView *sub in cellView.subviews) {
+        CGSize size = sub.bounds.size;
+        if (size.width <= 200 || size.height <= 56) continue;
+        if ([NSStringFromClass(sub.class) rangeOfString:@"HeadImage"].location != NSNotFound) continue;
+        CGFloat area = size.width * size.height;
+        if (area > bestArea) { bestArea = area; best = sub; }
+    }
+    return best;
+}
+
+static BOOL WCDPayCellIsSender(UIView *cellView, UIView *container) {
+    for (UIView *sub in cellView.subviews) {
+        if ([NSStringFromClass(sub.class) rangeOfString:@"HeadImage"].location != NSNotFound) {
+            return CGRectGetMidX(sub.frame) > cellView.bounds.size.width / 2;
+        }
+    }
+    return CGRectGetMidX(container.frame) > cellView.bounds.size.width / 2;
+}
+
+static void WCDMaskPayContainer(UIView *container, BOOL sender) {
+    CGRect bounds = container.bounds;
+    if (bounds.size.width < 50 || bounds.size.height < 30) return;
+    // fix65: mask with the exact message-bubble contour (same traced
+    // silhouette text/file bubbles use), so card corners match message
+    // corners precisely instead of a plain radius-18 rounded rect.
+    CGPathRef bubblePath = WCDBubblePath(bounds, sender);
+    CAShapeLayer *mask = nil;
+    if ([container.layer.mask isKindOfClass:CAShapeLayer.class] &&
+        [@"WCDPayCardMask" isEqualToString:container.layer.mask.name]) {
+        mask = (CAShapeLayer *)container.layer.mask;
+    } else {
+        mask = [CAShapeLayer layer];
+        mask.name = @"WCDPayCardMask";
+        container.layer.mask = mask;
+    }
+    mask.frame = bounds;
+    if (bubblePath) {
+        mask.path = bubblePath;
+        CGPathRelease(bubblePath);
+    } else {
+        mask.path = [UIBezierPath bezierPathWithRoundedRect:bounds cornerRadius:18].CGPath;
+    }
+}
+
+static void WCDStylePayCell(UIView *cellView) {
+    int budget = 200;
+    WCDStylePayCardViews(cellView, &budget);
+    UIView *container = WCDFindPayContainer(cellView);
+    BOOL sender = container ? WCDPayCellIsSender(cellView, container) : YES;
+    if (container) WCDMaskPayContainer(container, sender);
+    if (!objc_getAssociatedObject(cellView, &kWCDPayCardStyledKey)) {
+        objc_setAssociatedObject(cellView, &kWCDPayCardStyledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        WCDLogImageRequest([NSString stringWithFormat:@"CARD styled %@ container=%@ sender=%d",
+            NSStringFromClass(cellView.class),
+            container ? NSStringFromCGRect(container.frame) : @"none", sender]);
+    }
+}
+
+static void WCDHookPayCellLayout(id self, SEL selector) {
+    ((void (*)(id, SEL))WCDOriginalPayCellLayout)(self, selector);
+    WCDStylePayCell((UIView *)self);
+}
+
+static UIView *WCDFindPayCellView(UIView *view, int *budget) {
+    if (!view || *budget <= 0) return nil;
+    (*budget)--;
+    NSString *name = NSStringFromClass(view.class);
+    if ([name rangeOfString:@"Pay"].location != NSNotFound &&
+        [name rangeOfString:@"CellView"].location != NSNotFound) {
+        return view;
+    }
+    for (UIView *sub in view.subviews) {
+        UIView *found = WCDFindPayCellView(sub, budget);
+        if (found) return found;
+    }
+    return nil;
+}
+
 static void WCDHookChatTableCellLayoutSubviews(id self, SEL selector) {
     ((void (*)(id, SEL))WCDOriginalChatTableCellLayoutSubviews)(self, selector);
-    WCDHideSmallEffectViewsInView((UIView *)self);
-    WCDHidePressedBubbleVariant((UIView *)self);
-    WCDMoveSenderAvatarToTail((UIView *)self);
+    UIView *cell = (UIView *)self;
+    WCDHideSmallEffectViewsInView(cell);
+    WCDHidePressedBubbleVariant(cell);
+    WCDMoveSenderAvatarToTail(cell);
+    UIView *payCell = objc_getAssociatedObject(cell, &kWCDPayCellViewKey);
+    if (!payCell || ![payCell isDescendantOfView:cell]) {
+        int budget = 80;
+        payCell = WCDFindPayCellView(cell, &budget);
+        if (payCell) {
+            objc_setAssociatedObject(cell, &kWCDPayCellViewKey, payCell, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    if (payCell) WCDStylePayCell(payCell);
 }
 
 static IMP WCDOriginalRevokeLayoutSubviews;
@@ -1387,7 +1598,7 @@ static unsigned WCDInstallBubbleHooks(void) {
     static BOOL bootLogged = NO;
     if (!bootLogged) {
         bootLogged = YES;
-        WCDLogImageRequest([NSString stringWithFormat:@"BOOT fix58 yyAsync=%@ setImage/layout/trait=%u contents=%u pills=%u",
+        WCDLogImageRequest([NSString stringWithFormat:@"BOOT fix118 yyAsync=%@ setImage/layout/trait=%u contents=%u pills=%u",
             yyAsync ? @"yes" : @"NO", installed, contentsHook, pillHooks]);
     }
     return installed + contentsHook + pillHooks;
@@ -2706,6 +2917,325 @@ static void WCDInvalidateLayout(UIViewController *controller) {
     if (controller.presentedViewController) WCDInvalidateLayout(controller.presentedViewController);
 }
 
+#pragma mark - Long-Press Menu Glass + Pressed Variant (fix61)
+
+// fix61: underlying hooks, replacing fix59/60 signature detection.
+// The debug dump (1797149095) identified the panel: MMMenuContentView
+// with MMMenuItemsScrollView inside. fix60's overlay approach flickered
+// between empty glass and original: WCDAttachFauxGlass hid the menu's
+// own visual-effect views (items gone), and WeChat reset the panel
+// background in layout after the one-time clear (black back). Now the
+// panel class itself is hooked: every layout pass re-clears its solid
+// background and keeps the glass as the panel's own background, items
+// scroll view brought to front, nothing hidden. The pressed/highlight
+// bubble variant is force-hidden at setHidden: so long-press can never
+// unhide the original-shape translucent bubble over ours.
+
+static IMP WCDOriginalMenuLayout;
+static IMP WCDOriginalMenuDidMove;
+static IMP WCDOriginalYYAsyncSetHidden;
+
+// fix62: the black fill survived fix61's direct-subview clearing, so it
+// lives deeper (scroll content) or is a dark visual-effect material.
+// Clear every full-size background in the panel subtree and remove the
+// effect from full-size effect views (content stays, material goes).
+// Item-sized views are never touched.
+static void WCDClearMenuBackgrounds(UIView *view, UIView *panel, int *budget) {
+    if (!view || *budget <= 0) return;
+    (*budget)--;
+    if ([view isKindOfClass:WCDFauxGlassView.class]) return;
+    BOOL fullSize = view.bounds.size.width >= panel.bounds.size.width * 0.9 &&
+                    view.bounds.size.height >= panel.bounds.size.height * 0.7;
+    if (fullSize) {
+        view.backgroundColor = UIColor.clearColor;
+        view.layer.backgroundColor = UIColor.clearColor.CGColor;
+        for (CALayer *sublayer in view.layer.sublayers) {
+            if ([sublayer isKindOfClass:CAShapeLayer.class] &&
+                sublayer.bounds.size.width >= panel.bounds.size.width * 0.9) {
+                ((CAShapeLayer *)sublayer).fillColor = UIColor.clearColor.CGColor;
+            }
+        }
+        if ([view isKindOfClass:UIVisualEffectView.class] &&
+            ![NSStringFromClass(view.class) isEqualToString:@"WCGlassEffectView"]) {
+            ((UIVisualEffectView *)view).effect = nil;
+        }
+    }
+    for (UIView *sub in view.subviews) WCDClearMenuBackgrounds(sub, panel, budget);
+}
+
+// fix85: Apple-style menu transition. Open springs from 60% scale
+// with overshoot; close shrinks back faster. Removal is intercepted
+// so the close animation can play before the panel actually leaves.
+static char WCDMenuAnimatedKey;
+static char WCDMenuClosingKey;
+
+static void WCDAnimateMenuOpen(UIView *panel) {
+    if (objc_getAssociatedObject(panel, &WCDMenuAnimatedKey)) return;
+    objc_setAssociatedObject(panel, &WCDMenuAnimatedKey, @YES,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    panel.alpha = 0;
+    panel.transform = CGAffineTransformConcat(
+        CGAffineTransformMakeScale(0.85, 0.85),
+        CGAffineTransformMakeTranslation(0, -8));
+    [UIView animateWithDuration:0.38 delay:0
+        usingSpringWithDamping:0.72 initialSpringVelocity:0.6
+        options:UIViewAnimationOptionAllowUserInteraction
+        animations:^{
+            panel.alpha = 1;
+            panel.transform = CGAffineTransformIdentity;
+        } completion:nil];
+}
+
+static IMP WCDOriginalMenuRemove;
+static void WCDHookMenuRemove(id self, SEL selector) {
+    UIView *panel = (UIView *)self;
+    if (!panel.window || panel.alpha == 0 ||
+        objc_getAssociatedObject(panel, &WCDMenuClosingKey)) {
+        ((void (*)(id, SEL))WCDOriginalMenuRemove)(self, selector);
+        return;
+    }
+    objc_setAssociatedObject(panel, &WCDMenuClosingKey, @YES,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    panel.userInteractionEnabled = NO;
+    [UIView animateWithDuration:0.22 delay:0
+        options:UIViewAnimationOptionCurveEaseIn
+        animations:^{
+            panel.alpha = 0;
+            panel.transform = CGAffineTransformConcat(
+                CGAffineTransformMakeScale(0.9, 0.9),
+                CGAffineTransformMakeTranslation(0, -6));
+        } completion:^(BOOL finished) {
+            ((void (*)(id, SEL))WCDOriginalMenuRemove)(self, selector);
+            panel.alpha = 1;
+            panel.transform = CGAffineTransformIdentity;
+            panel.userInteractionEnabled = YES;
+            objc_setAssociatedObject(panel, &WCDMenuClosingKey, nil,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(panel, &WCDMenuAnimatedKey, nil,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }];
+}
+
+
+// fix101: tapping outside makes WeChat fade the panel itself; add
+// the shrink-back transform alongside that fade.
+static IMP WCDOriginalMenuSetAlpha;
+static void WCDHookMenuSetAlpha(id self, SEL selector, CGFloat alpha) {
+    UIView *panel = (UIView *)self;
+    if (alpha < 0.99 && panel.alpha >= 0.99 && panel.window &&
+        !objc_getAssociatedObject(panel, &WCDMenuClosingKey)) {
+        objc_setAssociatedObject(panel, &WCDMenuClosingKey, @YES,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [UIView animateWithDuration:0.22 delay:0
+            options:UIViewAnimationOptionCurveEaseIn
+            animations:^{
+                panel.transform = CGAffineTransformConcat(
+                    CGAffineTransformMakeScale(0.9, 0.9),
+                    CGAffineTransformMakeTranslation(0, -6));
+            } completion:nil];
+    }
+    ((void (*)(id, SEL, CGFloat))WCDOriginalMenuSetAlpha)(self, selector, alpha);
+}
+
+static void WCDStyleMenuPanel(UIView *panel) {
+    if (panel.bounds.size.width < 50 || panel.bounds.size.height < 50) return;
+    WCDAnimateMenuOpen(panel);
+    panel.backgroundColor = UIColor.clearColor;
+    panel.layer.backgroundColor = UIColor.clearColor.CGColor;
+    int budget = 400;
+    WCDClearMenuBackgrounds(panel, panel, &budget);
+
+    // fix66: debug 1797150803 shows the panel already contains WeChat's
+    // own WCGlassEffectView (333x94 inside a 333x110 panel; the extra
+    // 16pt is spacing toward the selected message). Use that view as
+    // the glass: swap its dark effect for native liquid glass. Exact
+    // original size/position, no overlay, renders with the menu.
+    UIView *nativeGlass = nil;
+    UIView *items = nil;
+    for (UIView *sub in panel.subviews) {
+        NSString *name = NSStringFromClass(sub.class);
+        if ([name isEqualToString:@"WCGlassEffectView"]) nativeGlass = sub;
+        if ([name isEqualToString:@"MMMenuItemsScrollView"]) items = sub;
+    }
+    CGFloat radius = panel.layer.cornerRadius > 1 ? panel.layer.cornerRadius : 28;
+    if (nativeGlass && [nativeGlass isKindOfClass:UIVisualEffectView.class]) {
+        // fix78: back to the fix65 layering that actually rendered
+        // glass (his delay video): our glass under the native view,
+        // native effect untouched. Only fix its two faults: frame
+        // matches the native plate (333x94, not full panel) and no
+        // delayed restyle.
+        CGFloat nativeRadius = nativeGlass.layer.cornerRadius > 1
+            ? nativeGlass.layer.cornerRadius : radius;
+        WCDFauxGlassView *owned = WCDOwnedGlass(panel);
+        if (!owned) {
+            WCDForceBlurNextGlass = YES;
+            owned = [[WCDFauxGlassView alloc] initWithFrame:nativeGlass.frame];
+            [panel insertSubview:owned belowSubview:nativeGlass];
+        }
+        if (!CGRectEqualToRect(owned.frame, nativeGlass.frame)) {
+            owned.frame = nativeGlass.frame;
+        }
+        if (owned.glassCornerRadius != nativeRadius) {
+            owned.glassCornerRadius = nativeRadius;
+            [owned setNeedsLayout];
+        }
+        owned.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        owned.strongBorder = NO;
+        owned.hideBorder = YES;
+        owned.tintOverlay.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+            return tc.userInterfaceStyle == UIUserInterfaceStyleDark
+                ? [UIColor colorWithWhite:0.05 alpha:0.05]
+                : [UIColor colorWithWhite:1.0 alpha:0.42];
+        }];
+        [owned setNeedsLayout];
+        [owned layoutIfNeeded];
+        if ([nativeGlass isKindOfClass:UIVisualEffectView.class] &&
+            ((UIVisualEffectView *)nativeGlass).effect) {
+            ((UIVisualEffectView *)nativeGlass).effect = nil;
+        }
+        // fix83: tint glass is in tree but invisible (debug
+        // 1797155132), so native view's backdrop layer still covers
+        // it. Move items to panel, hide native view whole.
+        UIView *scroll = nil;
+        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:nativeGlass];
+        while (stack.count && !scroll) {
+            UIView *current = stack.lastObject;
+            [stack removeLastObject];
+            for (UIView *sub in current.subviews) {
+                if ([NSStringFromClass(sub.class) isEqualToString:@"MMMenuItemsScrollView"]) {
+                    scroll = sub;
+                    break;
+                }
+                [stack addObject:sub];
+            }
+        }
+        if (scroll) {
+            if (scroll.superview != panel) [panel addSubview:scroll];
+            scroll.frame = nativeGlass.frame;
+            scroll.backgroundColor = UIColor.clearColor;
+            [panel bringSubviewToFront:scroll];
+            nativeGlass.hidden = YES;
+        }
+        // fix80: panel has 2 sublayers; a full-size shape/gradient
+        // layer may be the black plate above our glass. Log + hide it.
+        for (CALayer *sublayer in panel.layer.sublayers) {
+            id delegate = sublayer.delegate;
+            if (delegate == owned || delegate == nativeGlass) continue;
+            if (([sublayer isKindOfClass:CAShapeLayer.class] ||
+                 [sublayer isKindOfClass:CAGradientLayer.class]) &&
+                sublayer.bounds.size.width >= panel.bounds.size.width * 0.9) {
+                sublayer.hidden = YES;
+            }
+        }
+        panel.clipsToBounds = NO;
+        return;
+    }
+
+    // Fallback: no native glass view, size our glass to the items area.
+    CGRect glassFrame = items ? items.frame : panel.bounds;
+    WCDFauxGlassView *glass = WCDOwnedGlass(panel);
+    if (!glass) {
+        WCDForceBlurNextGlass = YES;
+        glass = [[WCDFauxGlassView alloc] initWithFrame:glassFrame];
+        [panel insertSubview:glass atIndex:0];
+    }
+    if (!CGRectEqualToRect(glass.frame, glassFrame)) glass.frame = glassFrame;
+    if (glass.glassCornerRadius != radius) {
+        glass.glassCornerRadius = radius;
+        [glass setNeedsLayout];
+    }
+    glass.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    panel.clipsToBounds = YES;
+    panel.layer.cornerCurve = kCACornerCurveContinuous;
+    [panel sendSubviewToBack:glass];
+    if (items) [panel bringSubviewToFront:items];
+}
+
+static void WCDHookMenuLayout(id self, SEL selector) {
+    ((void (*)(id, SEL))WCDOriginalMenuLayout)(self, selector);
+    UIView *panel = (UIView *)self;
+    WCDStyleMenuPanel(panel);
+}
+
+static void WCDHookMenuDidMove(id self, SEL selector) {
+    ((void (*)(id, SEL))WCDOriginalMenuDidMove)(self, selector);
+    UIView *panel = (UIView *)self;
+    if (!panel.window) {
+        // fix100: panel is reused; reset so every long-press animates.
+        objc_setAssociatedObject(panel, &WCDMenuAnimatedKey, nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(panel, &WCDMenuClosingKey, nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        panel.alpha = 1;
+        panel.transform = CGAffineTransformIdentity;
+        return;
+    }
+    WCDStyleMenuPanel(panel);
+    __weak UIView *weakPanel = panel;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIView *strongPanel = weakPanel;
+        if (strongPanel.window) WCDStyleMenuPanel(strongPanel);
+    });
+}
+
+static void WCDHookYYAsyncSetHidden(id self, SEL selector, BOOL hidden) {
+    if (!hidden) {
+        UIView *view = (UIView *)self;
+        UIView *parent = view.superview;
+        if (parent) {
+            UIView *first = nil;
+            for (UIView *sub in parent.subviews) {
+                if ([NSStringFromClass(sub.class) rangeOfString:@"YYAsyncImageView"].location != NSNotFound) {
+                    first = sub;
+                    break;
+                }
+            }
+            if (first && first != view && CGRectEqualToRect(view.frame, first.frame)) {
+                id contents = view.layer.contents;
+                if (contents && CFGetTypeID((__bridge CFTypeRef)contents) == CGImageGetTypeID()) {
+                    CGImageRef cg = (__bridge CGImageRef)contents;
+                    size_t w = CGImageGetWidth(cg);
+                    if (w == 171 || w == 173) hidden = YES;
+                }
+            }
+        }
+    }
+    ((void (*)(id, SEL, BOOL))WCDOriginalYYAsyncSetHidden)(self, selector, hidden);
+}
+
+
+static unsigned WCDInstallMenuGlassHooks(void) {
+    unsigned installed = 0;
+    Class menuPanel = NSClassFromString(@"MMMenuContentView");
+    if (menuPanel) {
+        installed += WCDInstallMethod(menuPanel, @selector(layoutSubviews),
+                                      (IMP)WCDHookMenuLayout, &WCDOriginalMenuLayout,
+                                      @encode(void), 2, NULL);
+        installed += WCDInstallMethod(menuPanel, @selector(didMoveToWindow),
+                                      (IMP)WCDHookMenuDidMove, &WCDOriginalMenuDidMove,
+                                      @encode(void), 2, NULL);
+        installed += WCDInstallMethod(menuPanel, @selector(setAlpha:),
+                                      (IMP)WCDHookMenuSetAlpha, &WCDOriginalMenuSetAlpha,
+                                      @encode(void), 3, @encode(CGFloat));
+        installed += WCDInstallMethod(menuPanel, @selector(removeFromSuperview),
+                                      (IMP)WCDHookMenuRemove, &WCDOriginalMenuRemove,
+                                      @encode(void), 2, NULL);
+    }
+    Class payCell = NSClassFromString(@"WCPayC2CMessageCellView");
+    if (payCell) {
+        installed += WCDInstallMethod(payCell, @selector(layoutSubviews),
+                                      (IMP)WCDHookPayCellLayout, &WCDOriginalPayCellLayout,
+                                      @encode(void), 2, NULL);
+    }
+    Class yyAsync = NSClassFromString(@"YYAsyncImageView");
+    if (yyAsync) {
+        installed += WCDInstallMethod(yyAsync, @selector(setHidden:),
+                                      (IMP)WCDHookYYAsyncSetHidden, &WCDOriginalYYAsyncSetHidden,
+                                      @encode(void), 3, @encode(BOOL));
+    }
+    return installed;
+}
+
 #pragma mark - Hook Installation
 
 static unsigned WCDInstallVisualSwitchHooks(void) {
@@ -2992,15 +3522,493 @@ static unsigned WCDInstallLayoutHooks(void) {
     return installed;
 }
 
+#pragma mark - Media Group Stacking (fix63)
+
+// fix63: auto image stacking （自动堆叠） built in. WeChat gates the
+// folded multi-image card behind the experiment key
+// clicfg_msg_media_group_enabled=2; the grayscale has not reached this
+// account, so plugin switches did nothing. The experiment cache lives
+// in Library/WechatPrivate/<account>/mmexpt/ as two protobuf containers
+// (exptappkey.cache: key -> exptId, exptappitem.cache: exptId ->
+// MMExptItem with exptArgs in field 6). Format reference:
+// huami1314/WCLab (GPL-3.0); this is an original minimal implementation
+// for the single stacking key. Runs in the constructor, before WeChat
+// reads the cache; re-applied every launch, so a later sync overwrite
+// heals itself next launch. Any parse failure aborts with no write.
+// Originals are backed up once under Documents/WCDuoStyleExptBackup/.
+
+static BOOL WCDStackReadVarint(const uint8_t *b, NSUInteger len, NSUInteger *off, uint64_t *out) {
+    uint64_t value = 0;
+    int shift = 0;
+    while (*off < len) {
+        uint8_t byte = b[(*off)++];
+        value |= (uint64_t)(byte & 0x7F) << shift;
+        if ((byte & 0x80) == 0) { *out = value; return YES; }
+        shift += 7;
+        if (shift > 63) return NO;
+    }
+    return NO;
+}
+
+static void WCDStackAppendVarint(NSMutableData *out, uint64_t value) {
+    uint8_t buf[10];
+    NSUInteger n = 0;
+    do {
+        uint8_t byte = (uint8_t)(value & 0x7F);
+        value >>= 7;
+        if (value) byte |= 0x80;
+        buf[n++] = byte;
+    } while (value);
+    [out appendBytes:buf length:n];
+}
+
+static void WCDStackAppendBare(NSMutableData *out, NSData *payload) {
+    WCDStackAppendVarint(out, (uint64_t)payload.length);
+    [out appendData:payload];
+}
+
+static void WCDStackAppendField(NSMutableData *out, uint32_t field, uint64_t value) {
+    WCDStackAppendVarint(out, ((uint64_t)field << 3) | 0);
+    WCDStackAppendVarint(out, value);
+}
+
+static void WCDStackAppendBytesField(NSMutableData *out, uint32_t field, NSData *payload) {
+    WCDStackAppendVarint(out, ((uint64_t)field << 3) | 2);
+    WCDStackAppendBare(out, payload);
+}
+
+static BOOL WCDStackParsePairs(const uint8_t *b, NSUInteger len, NSUInteger off,
+                               NSMutableArray<NSData *> *keys, NSMutableArray<NSData *> *values) {
+    NSUInteger count = 0;
+    while (off < len) {
+        for (int side = 0; side < 2; side++) {
+            uint64_t size = 0;
+            if (!WCDStackReadVarint(b, len, &off, &size)) return NO;
+            if (size > len || off + (NSUInteger)size > len) return NO;
+            NSData *element = [NSData dataWithBytes:(b + off) length:(NSUInteger)size];
+            if (side == 0) [keys addObject:element]; else [values addObject:element];
+            off += (NSUInteger)size;
+        }
+        if (++count > 500000) return NO;
+    }
+    return off == len;
+}
+
+static BOOL WCDStackParseContainer(NSData *data, NSMutableArray<NSData *> *keys,
+                                   NSMutableArray<NSData *> *values, BOOL *hasHeader) {
+    if (!data || data.length > 64 * 1024 * 1024) return NO;
+    *hasHeader = NO;
+    if (data.length == 0) { *hasHeader = YES; return YES; }
+    const uint8_t *b = (const uint8_t *)data.bytes;
+    NSUInteger off = 0;
+    uint64_t header = 0;
+    NSMutableArray<NSData *> *ks = [NSMutableArray array];
+    NSMutableArray<NSData *> *vs = [NSMutableArray array];
+    if (WCDStackReadVarint(b, data.length, &off, &header) &&
+        WCDStackParsePairs(b, data.length, off, ks, vs)) {
+        *hasHeader = YES;
+        [keys addObjectsFromArray:ks];
+        [values addObjectsFromArray:vs];
+        return YES;
+    }
+    [ks removeAllObjects];
+    [vs removeAllObjects];
+    if (WCDStackParsePairs(b, data.length, 0, ks, vs)) {
+        [keys addObjectsFromArray:ks];
+        [values addObjectsFromArray:vs];
+        return YES;
+    }
+    return NO;
+}
+
+static NSData *WCDStackEncodeContainer(NSArray<NSData *> *keys, NSArray<NSData *> *values, BOOL hasHeader) {
+    NSMutableData *body = [NSMutableData data];
+    NSUInteger n = MIN(keys.count, values.count);
+    for (NSUInteger i = 0; i < n; i++) {
+        WCDStackAppendBare(body, keys[i]);
+        WCDStackAppendBare(body, values[i]);
+    }
+    if (!hasHeader) return body;
+    NSMutableData *out = [NSMutableData dataWithCapacity:body.length + 10];
+    WCDStackAppendVarint(out, (uint64_t)body.length);
+    [out appendData:body];
+    return out;
+}
+
+// Walk an MMExptItem protobuf; report exptId (field 1) and endTimeSec
+// (field 5). Returns NO on any structural surprise.
+static BOOL WCDStackItemInfo(NSData *item, uint32_t *outId, uint64_t *outEnd) {
+    const uint8_t *b = (const uint8_t *)item.bytes;
+    NSUInteger len = item.length, off = 0;
+    uint32_t exptId = 0;
+    uint64_t end = 0;
+    BOOL sawId = NO;
+    while (off < len) {
+        uint64_t tag = 0;
+        if (!WCDStackReadVarint(b, len, &off, &tag)) return NO;
+        uint32_t field = (uint32_t)(tag >> 3), wire = (uint32_t)(tag & 7);
+        if (wire == 0) {
+            uint64_t v = 0;
+            if (!WCDStackReadVarint(b, len, &off, &v)) return NO;
+            if (field == 1) { exptId = (uint32_t)v; sawId = YES; }
+            else if (field == 5) { end = v; }
+        } else if (wire == 2) {
+            uint64_t size = 0;
+            if (!WCDStackReadVarint(b, len, &off, &size)) return NO;
+            if (size > len || off + (NSUInteger)size > len) return NO;
+            off += (NSUInteger)size;
+        } else if (wire == 5) {
+            if (off + 4 > len) return NO;
+            off += 4;
+        } else if (wire == 1) {
+            if (off + 8 > len) return NO;
+            off += 8;
+        } else {
+            return NO;
+        }
+    }
+    if (outId) *outId = exptId;
+    if (outEnd) *outEnd = end;
+    return sawId;
+}
+
+static NSDictionary<NSString *, NSString *> *WCDStackItemArgs(NSData *item) {
+    const uint8_t *b = (const uint8_t *)item.bytes;
+    NSUInteger len = item.length, off = 0;
+    while (off < len) {
+        uint64_t tag = 0;
+        if (!WCDStackReadVarint(b, len, &off, &tag)) return @{};
+        uint32_t field = (uint32_t)(tag >> 3), wire = (uint32_t)(tag & 7);
+        if (wire == 0) {
+            uint64_t v = 0;
+            if (!WCDStackReadVarint(b, len, &off, &v)) return @{};
+        } else if (wire == 2) {
+            uint64_t size = 0;
+            if (!WCDStackReadVarint(b, len, &off, &size)) return @{};
+            if (size > len || off + (NSUInteger)size > len) return @{};
+            if (field == 6) {
+                NSMutableArray<NSData *> *ks = [NSMutableArray array];
+                NSMutableArray<NSData *> *vs = [NSMutableArray array];
+                if (!WCDStackParsePairs(b + off, (NSUInteger)size, 0, ks, vs)) {
+                    [ks removeAllObjects];
+                    [vs removeAllObjects];
+                    NSUInteger inner = 0;
+                    uint64_t header = 0;
+                    if (!WCDStackReadVarint(b + off, (NSUInteger)size, &inner, &header) ||
+                        !WCDStackParsePairs(b + off, (NSUInteger)size, inner, ks, vs)) {
+                        return @{};
+                    }
+                }
+                NSMutableDictionary<NSString *, NSString *> *dict = [NSMutableDictionary dictionary];
+                for (NSUInteger i = 0; i < ks.count; i++) {
+                    NSString *k = [[NSString alloc] initWithData:ks[i] encoding:NSUTF8StringEncoding];
+                    NSString *v = [[NSString alloc] initWithData:vs[i] encoding:NSUTF8StringEncoding];
+                    if (k) dict[k] = v ?: @"";
+                }
+                return dict;
+            }
+            off += (NSUInteger)size;
+        } else if (wire == 5) {
+            if (off + 4 > len) return @{};
+            off += 4;
+        } else if (wire == 1) {
+            if (off + 8 > len) return @{};
+        } else {
+            return @{};
+        }
+    }
+    return @{};
+}
+
+// Set one key inside an item's exptArgs (field 6), preserving every
+// other field and sibling key. resetTimes zeroes start/end (fields
+// 4/5) so an expired experiment becomes usable; donor items keep theirs.
+static NSData *WCDStackPatchItem(NSData *item, NSString *key, NSString *value, BOOL resetTimes) {
+    const uint8_t *b = (const uint8_t *)item.bytes;
+    NSUInteger len = item.length, off = 0;
+    NSMutableData *rebuilt = [NSMutableData dataWithCapacity:len + 64];
+    NSData *keyBytes = [key dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *valBytes = [value dataUsingEncoding:NSUTF8StringEncoding];
+    BOOL sawArgs = NO;
+    while (off < len) {
+        NSUInteger fieldStart = off;
+        uint64_t tag = 0;
+        if (!WCDStackReadVarint(b, len, &off, &tag)) return nil;
+        uint32_t field = (uint32_t)(tag >> 3), wire = (uint32_t)(tag & 7);
+        if (wire == 0) {
+            uint64_t v = 0;
+            if (!WCDStackReadVarint(b, len, &off, &v)) return nil;
+            if (resetTimes && (field == 4 || field == 5)) {
+                WCDStackAppendField(rebuilt, field, 0);
+            } else {
+                [rebuilt appendBytes:(b + fieldStart) length:(off - fieldStart)];
+            }
+        } else if (wire == 2) {
+            uint64_t size = 0;
+            if (!WCDStackReadVarint(b, len, &off, &size)) return nil;
+            if (size > len || off + (NSUInteger)size > len) return nil;
+            NSData *payload = [NSData dataWithBytes:(b + off) length:(NSUInteger)size];
+            off += (NSUInteger)size;
+            if (field != 6) {
+                [rebuilt appendBytes:(b + fieldStart) length:(off - fieldStart)];
+                continue;
+            }
+            sawArgs = YES;
+            NSMutableArray<NSData *> *ks = [NSMutableArray array];
+            NSMutableArray<NSData *> *vs = [NSMutableArray array];
+            BOOL innerHeader = NO;
+            if (!WCDStackParsePairs((const uint8_t *)payload.bytes, payload.length, 0, ks, vs)) {
+                [ks removeAllObjects];
+                [vs removeAllObjects];
+                NSUInteger inner = 0;
+                uint64_t header = 0;
+                if (WCDStackReadVarint((const uint8_t *)payload.bytes, payload.length, &inner, &header) &&
+                    WCDStackParsePairs((const uint8_t *)payload.bytes, payload.length, inner, ks, vs)) {
+                    innerHeader = YES;
+                } else {
+                    return nil;
+                }
+            }
+            BOOL found = NO;
+            for (NSUInteger i = 0; i < ks.count; i++) {
+                if ([ks[i] isEqualToData:keyBytes]) { vs[i] = valBytes; found = YES; }
+            }
+            if (!found) { [ks addObject:keyBytes]; [vs addObject:valBytes]; }
+            WCDStackAppendBytesField(rebuilt, 6, WCDStackEncodeContainer(ks, vs, innerHeader));
+        } else if (wire == 5) {
+            if (off + 4 > len) return nil;
+            off += 4;
+            [rebuilt appendBytes:(b + fieldStart) length:(off - fieldStart)];
+        } else if (wire == 1) {
+            if (off + 8 > len) return nil;
+            off += 8;
+            [rebuilt appendBytes:(b + fieldStart) length:(off - fieldStart)];
+        } else {
+            return nil;
+        }
+    }
+    if (!sawArgs) {
+        NSMutableData *args = [NSMutableData data];
+        WCDStackAppendBare(args, keyBytes);
+        WCDStackAppendBare(args, valBytes);
+        WCDStackAppendBytesField(rebuilt, 6, args);
+    }
+    return rebuilt;
+}
+
+static NSData *WCDStackSyntheticItem(uint32_t exptId, NSString *key, NSString *value) {
+    NSMutableData *args = [NSMutableData data];
+    WCDStackAppendBare(args, [key dataUsingEncoding:NSUTF8StringEncoding]);
+    WCDStackAppendBare(args, [value dataUsingEncoding:NSUTF8StringEncoding]);
+    NSMutableData *item = [NSMutableData data];
+    WCDStackAppendField(item, 1, exptId);
+    WCDStackAppendField(item, 2, 0);
+    WCDStackAppendField(item, 3, 0);
+    WCDStackAppendField(item, 4, 0);
+    WCDStackAppendField(item, 5, 0);
+    WCDStackAppendBytesField(item, 6, args);
+    WCDStackAppendField(item, 7, 0);
+    WCDStackAppendField(item, 8, 0);
+    WCDStackAppendField(item, 10, 0);
+    WCDStackAppendField(item, 11, 0);
+    WCDStackAppendField(item, 13, 0);
+    return item;
+}
+
+static BOOL WCDStackFileLocked(NSString *path) {
+    struct stat info;
+    return lstat(path.fileSystemRepresentation, &info) == 0 &&
+           (info.st_flags & UF_IMMUTABLE) != 0;
+}
+
+static void WCDStackSetLocked(NSString *path, BOOL locked) {
+    struct stat info;
+    if (lstat(path.fileSystemRepresentation, &info) != 0) return;
+    u_int32_t flags = locked ? (info.st_flags | UF_IMMUTABLE)
+                             : (info.st_flags & ~UF_IMMUTABLE);
+    if (flags != info.st_flags) chflags(path.fileSystemRepresentation, flags);
+}
+
+static void WCDPatchStackingInDirectory(NSString *dir) {
+    NSString *key = @"clicfg_msg_media_group_enabled";
+    NSString *value = @"2";
+    NSString *keyPath = [dir stringByAppendingPathComponent:@"exptappkey.cache"];
+    NSString *itemPath = [dir stringByAppendingPathComponent:@"exptappitem.cache"];
+    NSData *keyData = [NSData dataWithContentsOfFile:keyPath];
+    NSData *itemData = [NSData dataWithContentsOfFile:itemPath];
+    if (!keyData || !itemData) return;
+
+    NSMutableArray<NSData *> *ks = [NSMutableArray array];
+    NSMutableArray<NSData *> *kvs = [NSMutableArray array];
+    NSMutableArray<NSData *> *iks = [NSMutableArray array];
+    NSMutableArray<NSData *> *ivs = [NSMutableArray array];
+    BOOL keyHeader = NO, itemHeader = NO;
+    if (!WCDStackParseContainer(keyData, ks, kvs, &keyHeader) ||
+        !WCDStackParseContainer(itemData, iks, ivs, &itemHeader)) {
+        WCDLogImageRequest([NSString stringWithFormat:@"STACK skip parse %@",
+            dir.stringByDeletingLastPathComponent.lastPathComponent]);
+        return;
+    }
+
+    NSData *keyBytes = [key dataUsingEncoding:NSUTF8StringEncoding];
+    NSInteger keyIdx = -1;
+    for (NSUInteger i = 0; i < ks.count; i++) {
+        if ([ks[i] isEqualToData:keyBytes]) { keyIdx = (NSInteger)i; break; }
+    }
+
+    if (keyIdx >= 0) {
+        NSData *eidBytes = kvs[(NSUInteger)keyIdx];
+        NSInteger itemIdx = -1;
+        for (NSUInteger i = 0; i < iks.count; i++) {
+            if ([iks[i] isEqualToData:eidBytes]) { itemIdx = (NSInteger)i; break; }
+        }
+        if (itemIdx >= 0) {
+            NSString *current = WCDStackItemArgs(ivs[(NSUInteger)itemIdx])[key];
+            if ([current isEqualToString:value]) {
+                // fix67: lock the cache so WeChat's server sync cannot
+                // write its experiment table back over the key (WCLab
+                // locks after writing by default for the same reason).
+                WCDStackSetLocked(keyPath, YES);
+                WCDStackSetLocked(itemPath, YES);
+                WCDLogImageRequest(@"STACK ok already 2 locked");
+                return;
+            }
+            NSData *patched = WCDStackPatchItem(ivs[(NSUInteger)itemIdx], key, value, YES);
+            if (!patched) {
+                WCDLogImageRequest(@"STACK skip patch");
+                return;
+            }
+            ivs[(NSUInteger)itemIdx] = patched;
+        } else {
+            NSString *eid = [[NSString alloc] initWithData:eidBytes encoding:NSUTF8StringEncoding];
+            uint32_t eidNum = eid.length ? (uint32_t)strtoul(eid.UTF8String, NULL, 10) : 0;
+            if (eidNum == 0) {
+                eidNum = 0x7F000001u;
+                eid = [NSString stringWithFormat:@"%u", eidNum];
+                kvs[(NSUInteger)keyIdx] = [eid dataUsingEncoding:NSUTF8StringEncoding];
+            }
+            [iks addObject:[eid dataUsingEncoding:NSUTF8StringEncoding]];
+            [ivs addObject:WCDStackSyntheticItem(eidNum, key, value)];
+        }
+    } else {
+        // New key: hang it on a live donor item WeChat already accepts,
+        // so an unknown synthetic exptId cannot be filtered out.
+        BOOL reused = NO;
+        uint64_t now = (uint64_t)[NSDate date].timeIntervalSince1970;
+        for (NSUInteger i = 0; i < ivs.count && !reused; i++) {
+            uint32_t donorId = 0;
+            uint64_t donorEnd = 0;
+            if (!WCDStackItemInfo(ivs[i], &donorId, &donorEnd) || donorId == 0) continue;
+            if (donorEnd != 0 && donorEnd < now) continue;
+            NSData *patched = WCDStackPatchItem(ivs[i], key, value, NO);
+            if (!patched) continue;
+            ivs[i] = patched;
+            [ks addObject:keyBytes];
+            [kvs addObject:iks[i]];
+            reused = YES;
+        }
+        if (!reused) {
+            uint32_t synthetic = 0x7F000001u;
+            BOOL taken = YES;
+            while (taken) {
+                taken = NO;
+                NSString *candidate = [NSString stringWithFormat:@"%u", synthetic];
+                for (NSData *existing in iks) {
+                    NSString *eid = [[NSString alloc] initWithData:existing encoding:NSUTF8StringEncoding];
+                    if ([eid isEqualToString:candidate]) { taken = YES; synthetic++; break; }
+                }
+            }
+            NSString *eid = [NSString stringWithFormat:@"%u", synthetic];
+            [ks addObject:keyBytes];
+            [kvs addObject:[eid dataUsingEncoding:NSUTF8StringEncoding]];
+            [iks addObject:[eid dataUsingEncoding:NSUTF8StringEncoding]];
+            [ivs addObject:WCDStackSyntheticItem(synthetic, key, value)];
+        }
+    }
+
+    NSData *newKeyData = WCDStackEncodeContainer(ks, kvs, keyHeader);
+    NSData *newItemData = WCDStackEncodeContainer(iks, ivs, itemHeader);
+
+    // One-time backup of the untouched originals.
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *backupDir = [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/WCDuoStyleExptBackup"]
+        stringByAppendingPathComponent:dir.stringByDeletingLastPathComponent.lastPathComponent];
+    if (![fm fileExistsAtPath:[backupDir stringByAppendingPathComponent:@"exptappkey.cache"]]) {
+        [fm createDirectoryAtPath:backupDir withIntermediateDirectories:YES attributes:nil error:nil];
+        [keyData writeToFile:[backupDir stringByAppendingPathComponent:@"exptappkey.cache"] atomically:YES];
+        [itemData writeToFile:[backupDir stringByAppendingPathComponent:@"exptappitem.cache"] atomically:YES];
+    }
+
+    BOOL keyLocked = WCDStackFileLocked(keyPath);
+    BOOL itemLocked = WCDStackFileLocked(itemPath);
+    if (keyLocked) WCDStackSetLocked(keyPath, NO);
+    if (itemLocked) WCDStackSetLocked(itemPath, NO);
+
+    BOOL ok = [newItemData writeToFile:itemPath options:NSDataWritingAtomic error:nil] &&
+              [[NSData dataWithContentsOfFile:itemPath] isEqualToData:newItemData];
+    if (ok) {
+        ok = [newKeyData writeToFile:keyPath options:NSDataWritingAtomic error:nil] &&
+             [[NSData dataWithContentsOfFile:keyPath] isEqualToData:newKeyData];
+    }
+    if (!ok) {
+        [itemData writeToFile:itemPath options:NSDataWritingAtomic error:nil];
+        [keyData writeToFile:keyPath options:NSDataWritingAtomic error:nil];
+    }
+    if (ok) {
+        WCDStackSetLocked(keyPath, YES);
+        WCDStackSetLocked(itemPath, YES);
+    } else {
+        if (keyLocked) WCDStackSetLocked(keyPath, YES);
+        if (itemLocked) WCDStackSetLocked(itemPath, YES);
+    }
+    WCDLogImageRequest([NSString stringWithFormat:@"STACK %@ %@",
+        ok ? @"patched" : @"FAILED rolled back",
+        dir.stringByDeletingLastPathComponent.lastPathComponent]);
+}
+
+
+// fix70: WCRefine's 强开图片合并发送 works in-process, not via the
+// experiment cache: WeChat reads clicfg keys through getExpt:withDef:
+// family getters. Cache value 2 opened the picker option but sends
+// still split, so override the getter itself for this one key.
+// The owning class name is unknown, so discover classes responding
+// to these selectors at runtime and hook them, logging what matched.
+static void WCDEnsureMediaGroupStacking(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *home = NSHomeDirectory();
+    NSMutableArray<NSString *> *dirs = [NSMutableArray array];
+    for (NSString *base in @[@"Library/WechatPrivate", @"Library/Caches"]) {
+        NSString *basePath = [home stringByAppendingPathComponent:base];
+        NSString *direct = [basePath stringByAppendingPathComponent:@"mmexpt"];
+        if ([fm fileExistsAtPath:[direct stringByAppendingPathComponent:@"exptappkey.cache"]]) {
+            [dirs addObject:direct];
+        }
+        for (NSString *child in [fm contentsOfDirectoryAtPath:basePath error:nil]) {
+            NSString *candidate = [[basePath stringByAppendingPathComponent:child]
+                stringByAppendingPathComponent:@"mmexpt"];
+            if ([fm fileExistsAtPath:[candidate stringByAppendingPathComponent:@"exptappkey.cache"]] &&
+                [fm fileExistsAtPath:[candidate stringByAppendingPathComponent:@"exptappitem.cache"]]) {
+                [dirs addObject:candidate];
+            }
+        }
+    }
+    if (dirs.count == 0) {
+        WCDLogImageRequest(@"STACK no mmexpt directory found");
+        return;
+    }
+    for (NSString *dir in dirs) WCDPatchStackingInDirectory(dir);
+}
+
 static void WCDInstallAllHooks(void) {
     unsigned visualCount = WCDInstallVisualSwitchHooks();
     unsigned softEdgeCount = WCDInstallSoftEdgeHooks();
     unsigned glassCount = WCDInstallLowIOSGlassHooks();
     unsigned layoutCount = WCDInstallLayoutHooks();
     unsigned bubbleCount = WCDInstallBubbleHooks();
-    if (visualCount || softEdgeCount || glassCount || layoutCount || bubbleCount) {
-        NSLog(@"[WCDuoStyle] installed hooks: visual=%u softEdge=%u lowIOSGlass=%u layout=%u",
-              visualCount, softEdgeCount, glassCount, layoutCount);
+    unsigned menuCount = WCDInstallMenuGlassHooks();
+    if (visualCount || softEdgeCount || glassCount || layoutCount || bubbleCount || menuCount) {
+        NSLog(@"[WCDuoStyle] installed hooks: visual=%u softEdge=%u lowIOSGlass=%u layout=%u menu=%u",
+              visualCount, softEdgeCount, glassCount, layoutCount, menuCount);
         for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
             if (![scene isKindOfClass:UIWindowScene.class]) continue;
             for (UIWindow *window in ((UIWindowScene *)scene).windows) {
@@ -3014,11 +4022,13 @@ static void WCDInstallAllHooks(void) {
 __attribute__((constructor)) static void WCDStart(void) {
     if (strcmp(getprogname(), "WeChat")) return;
     @autoreleasepool {
+        WCDEnsureMediaGroupStacking();
         WCDInstallVisualSwitchHooks();
         WCDInstallSoftEdgeHooks();
         WCDInstallLowIOSGlassHooks();
         WCDInstallLayoutHooks();
         WCDInstallBubbleHooks();
+        WCDInstallMenuGlassHooks();
 
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
         for (NSNotificationName name in @[UIApplicationDidFinishLaunchingNotification,
