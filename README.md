@@ -63,3 +63,11 @@ This plugin is for learning purposes only. Use at your own risk. Not affiliated 
 ## 许可证 / License
 
 [MIT](LICENSE)
+
+## 赞赏 / Donate
+
+如果这个插件对你有帮助，欢迎赞赏支持。
+
+If this plugin helps you, donations are welcome.
+
+<img src="donate.jpg" width="280" alt="赞赏码">
