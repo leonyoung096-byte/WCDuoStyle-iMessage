@@ -976,9 +976,7 @@ static void WCDHookYYAsyncSetImage(id self, SEL selector, UIImage *image) {
     }
 }
 
-static void WCDHookYYAsyncLayoutSubviews(id self, SEL selector) {
-    ((void (*)(id, SEL))WCDOriginalYYAsyncLayoutSubviews)(self, selector);
-    UIView *view = (UIView *)self;
+static void WCDTryRenderBubble(UIView *view) {
     NSNumber *stored = objc_getAssociatedObject(view, &kWCDBubbleSenderKey);
     if (stored) {
         // This view was rendered as a bubble before: rebuild if the cell
@@ -1029,6 +1027,27 @@ static void WCDHookYYAsyncTraitChanged(id self, SEL selector, UITraitCollection 
         NSNumber *storedSlice = objc_getAssociatedObject(view, &kWCDBubbleSliceKey);
         WCDSetBubbleImage(view, stored.boolValue, storedDark ? storedDark.boolValue : NO, storedSlice ? storedSlice.intValue : 0, @"trait:");
     }
+}
+
+static IMP WCDOriginalYYAsyncDidMove;
+static IMP WCDOriginalYYAsyncSetFrame;
+
+static void WCDHookYYAsyncLayoutSubviews(id self, SEL selector) {
+    ((void (*)(id, SEL))WCDOriginalYYAsyncLayoutSubviews)(self, selector);
+    WCDTryRenderBubble((UIView *)self);
+}
+
+// Just-sent voice bubbles flash green: setImage:/setContents: fire
+// before bounds are final, so rendering waits for a later layout.
+// Render as soon as the view lands in the window / gets its frame.
+static void WCDHookYYAsyncDidMove(id self, SEL selector) {
+    ((void (*)(id, SEL))WCDOriginalYYAsyncDidMove)(self, selector);
+    if (((UIView *)self).window) WCDTryRenderBubble((UIView *)self);
+}
+
+static void WCDHookYYAsyncSetFrame(id self, SEL selector, CGRect frame) {
+    ((void (*)(id, SEL, CGRect))WCDOriginalYYAsyncSetFrame)(self, selector, frame);
+    if (((UIView *)self).window) WCDTryRenderBubble((UIView *)self);
 }
 
 // fix17 catch-all: the 1796637321 export proved the bubble bitmap always
@@ -1118,7 +1137,20 @@ static void WCDHideEffectViewsInView(UIView *view) {
     }
 }
 
+static BOOL WCDContainsRichText(UIView *view) {
+    for (UIView *sub in view.subviews) {
+        if ([NSStringFromClass(sub.class) isEqualToString:@"CTRichTextView"]) return YES;
+    }
+    return NO;
+}
+
 static void WCDTransparentVoiceCell(UIView *view) {
+    // Transcription container: plain UIView with dynamic bg color
+    // holding CTRichTextView (debug 1797238459). Clear its bg.
+    if (WCDContainsRichText(view)) {
+        view.backgroundColor = UIColor.clearColor;
+        view.layer.backgroundColor = UIColor.clearColor.CGColor;
+    }
     for (UIView *sub in view.subviews) {
         if ([sub isKindOfClass:UIVisualEffectView.class]) {
             WCDHidePillEffectView((UIVisualEffectView *)sub);
@@ -1228,7 +1260,25 @@ static UIView *WCDCachedBubbleContainer(UIView *cell, UIView *avatar) {
     return nil;
 }
 
+static BOOL WCDCellContainsClass(UIView *view, NSString *name) {
+    if ([NSStringFromClass(view.class) isEqualToString:name]) return YES;
+    for (UIView *sub in view.subviews) {
+        if (WCDCellContainsClass(sub, name)) return YES;
+    }
+    return NO;
+}
+
 static void WCDMoveSenderAvatarToTail(UIView *view) {
+    // Voice cells: transcription expands the container, avatar must
+    // stay at the top like the receiver side.
+    if (WCDCellContainsClass(view, @"VoiceMessageCellView")) {
+        UIView *avatar = WCDCachedSenderAvatar(view);
+        if (avatar && avatar.frame.origin.y != 2.0) {
+            avatar.frame = CGRectMake(avatar.frame.origin.x, 2.0,
+                                      avatar.frame.size.width, avatar.frame.size.height);
+        }
+        return;
+    }
     int slice = WCDBubbleSliceKindInCell(view);
     if (slice < 0) {
         // fix53: a card (location/file) is always a single bubble, so its
@@ -1536,6 +1586,135 @@ static void WCDHookLocationCellLayoutSubviews(id self, SEL selector) {
     WCDShrinkLocationMap((UIView *)self);
 }
 
+// Transcription text background must stay transparent always:
+// toggling 转文字 off/on re-adds the effect view without a cell
+// layout, so catch it at the effect view itself.
+static BOOL WCDIsPillEffectView(UIView *view) {
+    if (view.tag != 102289) return NO;
+    for (UIView *v = view.superview; v; v = v.superview) {
+        NSString *name = NSStringFromClass(v.class);
+        if ([name isEqualToString:@"VoiceMessageCellView"] ||
+            [name isEqualToString:@"ChatTableViewCell"]) return YES;
+    }
+    return NO;
+}
+
+static IMP WCDOriginalEffectDidMove;
+static void WCDHookEffectDidMove(id self, SEL selector) {
+    ((void (*)(id, SEL))WCDOriginalEffectDidMove)(self, selector);
+    UIView *view = (UIView *)self;
+    if (view.window && WCDIsPillEffectView(view)) {
+        WCDHidePillEffectView((UIVisualEffectView *)view);
+    }
+}
+
+static IMP WCDOriginalEffectSetHidden;
+static void WCDHookEffectSetHidden(id self, SEL selector, BOOL hidden) {
+    UIView *view = (UIView *)self;
+    if (!hidden && WCDIsPillEffectView(view)) hidden = YES;
+    ((void (*)(id, SEL, BOOL))WCDOriginalEffectSetHidden)(self, selector, hidden);
+}
+
+static IMP WCDOriginalViewSetBackgroundColor;
+static void WCDHookViewSetBackgroundColor(id self, SEL selector, id color) {
+    UIView *view = (UIView *)self;
+    // Voice recording overlay bubble: WeChat green -> bubble blue.
+    if (color && [color isKindOfClass:UIColor.class]) {
+        CGFloat r = 0, g = 0, b = 0, a = 0;
+        if ([(UIColor *)color getRed:&r green:&g blue:&b alpha:&a] &&
+            g > 0.55 && r < 0.35 && b < 0.5 &&
+            (view.bounds.size.width > 100 ||
+             (view.bounds.size.width >= 8 && view.bounds.size.width <= 32 &&
+              view.bounds.size.height >= 4 && view.bounds.size.height <= 20))) {
+            color = [UIColor colorWithRed:0 green:145 / 255.0 blue:1.0 alpha:a];
+        }
+    }
+    if (color && WCDContainsRichText(view)) {
+        for (UIView *v = view.superview; v; v = v.superview) {
+            if ([NSStringFromClass(v.class) isEqualToString:@"VoiceMessageCellView"]) {
+                color = UIColor.clearColor;
+                break;
+            }
+        }
+    }
+    ((void (*)(id, SEL, id))WCDOriginalViewSetBackgroundColor)(self, selector, color);
+}
+
+// Pin avatar corner radius: WeChat relayout resets it, 黄白助手
+// re-applies its round-avatar radius a beat later, so the corners
+// visibly flicker. Remember the largest radius ever set on an
+// avatar layer and force it back whenever a smaller one arrives.
+static const char kWCDAvatarRadiusKey;
+static IMP WCDOriginalLayerSetCornerRadius;
+static void WCDHookLayerSetCornerRadius(id self, SEL selector, CGFloat radius) {
+    CALayer *layer = (CALayer *)self;
+    id delegate = layer.delegate;
+    BOOL isAvatar = NO;
+    if ([delegate isKindOfClass:UIView.class]) {
+        UIView *view = (UIView *)delegate;
+        if ([NSStringFromClass(view.class) rangeOfString:@"HeadImage"].location != NSNotFound) {
+            isAvatar = YES;
+        } else if ([NSStringFromClass(view.superview.class) rangeOfString:@"HeadImage"].location != NSNotFound) {
+            isAvatar = YES;
+        }
+    }
+    if (isAvatar) {
+        NSNumber *stored = objc_getAssociatedObject(layer, &kWCDAvatarRadiusKey);
+        if (!stored || radius > stored.doubleValue) {
+            objc_setAssociatedObject(layer, &kWCDAvatarRadiusKey, @(radius), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        } else if (radius < stored.doubleValue) {
+            radius = stored.doubleValue;
+        }
+    }
+    ((void (*)(id, SEL, CGFloat))WCDOriginalLayerSetCornerRadius)(self, selector, radius);
+}
+
+// Recording bubble tail is a shape layer filled WeChat green.
+static IMP WCDOriginalShapeSetFillColor;
+static void WCDHookShapeSetFillColor(id self, SEL selector, CGColorRef color) {
+    if (color) {
+        const CGFloat *c = CGColorGetComponents(color);
+        size_t n = CGColorGetNumberOfComponents(color);
+        if (n >= 3 && c[1] > 0.55 && c[0] < 0.35 && c[2] < 0.5) {
+            CAShapeLayer *layer = (CAShapeLayer *)self;
+            if (layer.bounds.size.width > 8) {
+                color = [UIColor colorWithRed:0 green:145 / 255.0 blue:1.0 alpha:(n >= 4 ? c[3] : 1.0)].CGColor;
+            }
+        }
+    }
+    ((void (*)(id, SEL, CGColorRef))WCDOriginalShapeSetFillColor)(self, selector, color);
+}
+
+// Recording overlay bubble is a green bitmap (tail included);
+// recolor the whole bitmap blue, preserving alpha.
+static UIImage *WCDBlueTintedIfGreen(UIImage *image) {
+    if (!image || !image.CGImage) return image;
+    BOOL big = image.size.width >= 100 && image.size.height >= 40;
+    BOOL tail = image.size.width >= 8 && image.size.width <= 32 &&
+                image.size.height >= 4 && image.size.height <= 20;
+    if (!big && !tail) return image;
+    CGFloat r, g, b;
+    WCDAvgColorOfImage(image, &r, &g, &b);
+    if (!(g > 120 && r < 90 && b < 130)) return image;
+    UIGraphicsBeginImageContextWithOptions(image.size, NO, image.scale);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    CGRect rect = CGRectMake(0, 0, image.size.width, image.size.height);
+    CGContextTranslateCTM(ctx, 0, image.size.height);
+    CGContextScaleCTM(ctx, 1, -1);
+    CGContextClipToMask(ctx, rect, image.CGImage);
+    CGContextSetFillColorWithColor(ctx, [UIColor colorWithRed:0 green:145 / 255.0 blue:1.0 alpha:1.0].CGColor);
+    CGContextFillRect(ctx, rect);
+    UIImage *out = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return out ?: image;
+}
+
+static IMP WCDOriginalImageViewSetImage;
+static void WCDHookImageViewSetImage(id self, SEL selector, UIImage *image) {
+    image = WCDBlueTintedIfGreen(image);
+    ((void (*)(id, SEL, id))WCDOriginalImageViewSetImage)(self, selector, image);
+}
+
 static unsigned WCDInstallTransparentPillHooks(void) {
     unsigned installed = 0;
     Class tableCell = NSClassFromString(@"ChatTableViewCell");
@@ -1562,6 +1741,24 @@ static unsigned WCDInstallTransparentPillHooks(void) {
                                       (IMP)WCDHookVoiceLayoutSubviews, &WCDOriginalVoiceLayoutSubviews,
                                       @encode(void), 2, NULL);
     }
+    installed += WCDInstallMethod(UIImageView.class, @selector(setImage:),
+                                  (IMP)WCDHookImageViewSetImage, &WCDOriginalImageViewSetImage,
+                                  @encode(void), 3, @encode(id));
+    installed += WCDInstallMethod(CAShapeLayer.class, @selector(setFillColor:),
+                                  (IMP)WCDHookShapeSetFillColor, &WCDOriginalShapeSetFillColor,
+                                  @encode(void), 3, @encode(CGColorRef));
+    installed += WCDInstallMethod(CALayer.class, @selector(setCornerRadius:),
+                                  (IMP)WCDHookLayerSetCornerRadius, &WCDOriginalLayerSetCornerRadius,
+                                  @encode(void), 3, @encode(CGFloat));
+    installed += WCDInstallMethod(UIView.class, @selector(setBackgroundColor:),
+                                  (IMP)WCDHookViewSetBackgroundColor, &WCDOriginalViewSetBackgroundColor,
+                                  @encode(void), 3, @encode(id));
+    installed += WCDInstallMethod(UIVisualEffectView.class, @selector(didMoveToWindow),
+                                  (IMP)WCDHookEffectDidMove, &WCDOriginalEffectDidMove,
+                                  @encode(void), 2, NULL);
+    installed += WCDInstallMethod(UIVisualEffectView.class, @selector(setHidden:),
+                                  (IMP)WCDHookEffectSetHidden, &WCDOriginalEffectSetHidden,
+                                  @encode(void), 3, @encode(BOOL));
     Class location = NSClassFromString(@"LocationMessageCellView");
     if (location) {
         installed += WCDInstallMethod(location, @selector(layoutSubviews),
@@ -1582,6 +1779,12 @@ static unsigned WCDInstallBubbleHooks(void) {
         installed += WCDInstallMethod(yyAsync, @selector(layoutSubviews),
                                       (IMP)WCDHookYYAsyncLayoutSubviews, &WCDOriginalYYAsyncLayoutSubviews,
                                       @encode(void), 2, NULL);
+        installed += WCDInstallMethod(yyAsync, @selector(didMoveToWindow),
+                                      (IMP)WCDHookYYAsyncDidMove, &WCDOriginalYYAsyncDidMove,
+                                      @encode(void), 2, NULL);
+        installed += WCDInstallMethod(yyAsync, @selector(setFrame:),
+                                      (IMP)WCDHookYYAsyncSetFrame, &WCDOriginalYYAsyncSetFrame,
+                                      @encode(void), 3, @encode(CGRect));
         installed += WCDInstallMethod(yyAsync, sel_registerName("traitCollectionDidChange:"),
                                       (IMP)WCDHookYYAsyncTraitChanged, &WCDOriginalYYAsyncTraitChanged,
                                       @encode(void), 3, @encode(id));
