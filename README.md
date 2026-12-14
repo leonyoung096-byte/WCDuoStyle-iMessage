@@ -70,4 +70,4 @@ This plugin is for learning purposes only. Use at your own risk. Not affiliated 
 
 If this plugin helps you, donations are welcome.
 
-<img src="donate.jpg" width="280" alt="赞赏码">
+<img src="donate.svg" width="280" alt="赞赏码">

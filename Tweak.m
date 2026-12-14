@@ -507,7 +507,7 @@ static CGPathRef WCDBubblePath(CGRect r, BOOL sender) {
     CGFloat W = r.size.width, H = r.size.height;
     CGFloat R = MIN(18.0, MIN(W, H) / 2.0);
     UIBezierPath *p = [UIBezierPath bezierPath];
-    if (W < 44 || H < 40) {
+    if (W < 44 || H < 34) {
         [p moveToPoint:CGPointMake(r.origin.x + R, r.origin.y)];
         [p addLineToPoint:CGPointMake(r.origin.x + W - R, r.origin.y)];
         [p addArcWithCenter:CGPointMake(r.origin.x + W - R, r.origin.y + R) radius:R startAngle:-M_PI_2 endAngle:0 clockwise:YES];
@@ -877,14 +877,14 @@ static BOOL WCDBubbleKindOfImage(UIImage *img, BOOL *senderOut, int *sliceKindOu
     if (!img || !img.CGImage) return NO;
     size_t w = CGImageGetWidth(img.CGImage);
     size_t h = CGImageGetHeight(img.CGImage);
-    if (!(w == 171 || w == 173)) return NO;
+    if (!(w == 171 || w == 173 || (w == 150 && h == 150))) return NO;
     CGFloat r, g, b;
     WCDAvgColorOfImage(img, &r, &g, &b);
     if (r < 0) return NO;
     if (g > 120 && r < 80) { *senderOut = YES; }
     else if (fabs(r - g) < 25 && fabs(g - b) < 25) { *senderOut = NO; }
     else return NO;
-    if (sliceKindOut) *sliceKindOut = (h == 120) ? 0 : (h <= 12) ? 2 : -1;
+    if (sliceKindOut) *sliceKindOut = (h == 120 || h == 150) ? 0 : (h <= 12) ? 2 : -1;
     return YES;
 }
 
@@ -930,7 +930,8 @@ static int WCDCellBubbleKind(UIView *view) {
         NSString *name = NSStringFromClass(v.class);
         if ([name hasSuffix:@"CellView"]) {
             if ([name isEqualToString:@"TextMessageCellView"]
-                || [name isEqualToString:@"VoiceMessageCellView"]) return 1;
+                || [name isEqualToString:@"VoiceMessageCellView"]
+                || [name isEqualToString:@"StreamMDMessageCellView"]) return 1;
             if ([name rangeOfString:@"Call"].location != NSNotFound) return 1;
             if ([name rangeOfString:@"VoIP"].location != NSNotFound) return 1;
             return 2;
@@ -996,18 +997,18 @@ static void WCDTryRenderBubble(UIView *view) {
     CGImageRef cg = (__bridge CGImageRef)view.layer.contents;
     if (cg) {
         size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
-        if (w == 171 || w == 173) {
+        if (w == 171 || w == 173 || (w == 150 && h == 150)) {
             CGFloat r, g, b;
             WCDAvgColorOfCGImage(cg, &r, &g, &b);
             BOOL sender = NO, kind = NO;
-            if (r >= 0 && g > 120 && r < 80) { sender = YES; kind = YES; }
+            if (r >= 0 && g > 120 && g > r + 40) { sender = YES; kind = YES; }
             else if (r >= 0 && fabs(r - g) < 25 && fabs(g - b) < 25) { sender = NO; kind = YES; }
             if (kind) {
                 int cellKind = WCDCellBubbleKind(view);
                 if (cellKind) {
                     BOOL forceDark = (cellKind == 2);
                     if (forceDark) sender = WCDCellIsSender(view);
-                    int sliceKind = (h == 120) ? 0 : (h <= 12) ? 2 : -1;
+                    int sliceKind = (h == 120 || h == 150) ? 0 : (h <= 12) ? 2 : -1;
                     sliceKind = WCDResolveSliceKind(sliceKind, view);
                     WCDSetBubbleImage(view, sender, forceDark, sliceKind, @"layout:contents");
                 }
@@ -1071,18 +1072,18 @@ static void WCDHookLayerSetContents(id self, SEL selector, id contents) {
     if (!contents || CFGetTypeID((__bridge CFTypeRef)contents) != CGImageGetTypeID()) return;
     CGImageRef cg = (__bridge CGImageRef)contents;
     size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
-    if (!(w == 171 || w == 173)) return;
+    if (!(w == 171 || w == 173 || (w == 150 && h == 150))) return;
     CGFloat r, g, b;
     WCDAvgColorOfCGImage(cg, &r, &g, &b);
     BOOL sender = NO, kind = NO;
-    if (r >= 0 && g > 120 && r < 80) { sender = YES; kind = YES; }
+    if (r >= 0 && g > 120 && g > r + 40) { sender = YES; kind = YES; }
     else if (r >= 0 && fabs(r - g) < 25 && fabs(g - b) < 25) { sender = NO; kind = YES; }
     if (kind) {
         int cellKind = WCDCellBubbleKind((UIView *)delegate);
         if (cellKind) {
             BOOL forceDark = (cellKind == 2);
             if (forceDark) sender = WCDCellIsSender((UIView *)delegate);
-            int sliceKind = (h == 120) ? 0 : (h <= 12) ? 2 : -1;
+            int sliceKind = (h == 120 || h == 150) ? 0 : (h <= 12) ? 2 : -1;
             sliceKind = WCDResolveSliceKind(sliceKind, (UIView *)delegate);
             // fix55: the original IMP above just reset this layer's
             // contents to WeChat's default bitmap. The render-key
@@ -1623,10 +1624,32 @@ static void WCDHookViewSetBackgroundColor(id self, SEL selector, id color) {
         CGFloat r = 0, g = 0, b = 0, a = 0;
         if ([(UIColor *)color getRed:&r green:&g blue:&b alpha:&a] &&
             g > 0.55 && r < 0.35 && b < 0.5 &&
-            (view.bounds.size.width > 100 ||
+            ((view.bounds.size.width >= 120 && view.bounds.size.width <= 220 &&
+              view.bounds.size.height >= 60 && view.bounds.size.height <= 110) ||
              (view.bounds.size.width >= 8 && view.bounds.size.width <= 32 &&
               view.bounds.size.height >= 4 && view.bounds.size.height <= 20))) {
             color = [UIColor colorWithRed:0 green:145 / 255.0 blue:1.0 alpha:a];
+        }
+    }
+    if (color && [color isKindOfClass:UIColor.class] &&
+        view.traitCollection.userInterfaceStyle != UIUserInterfaceStyleDark &&
+        view.bounds.size.width >= 300 &&
+        view.bounds.size.height >= 50 && view.bounds.size.height <= 90) {
+        CGFloat r = 0, g = 0, b = 0, a = 0;
+        if ([(UIColor *)color getRed:&r green:&g blue:&b alpha:&a] &&
+            fabs(r - 0.18) < 0.01 && fabs(g - 0.18) < 0.01) {
+            color = [UIColor colorWithRed:0.85 green:0.96 blue:0.86 alpha:1.0];
+        }
+    }
+    // Session-list selection bar: wide cell-sized green -> dark grey.
+    if (color && [color isKindOfClass:UIColor.class] &&
+        view.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark &&
+        view.bounds.size.width >= 300 &&
+        view.bounds.size.height >= 50 && view.bounds.size.height <= 90) {
+        CGFloat r = 0, g = 0, b = 0, a = 0;
+        UIColor *resolved = [(UIColor *)color resolvedColorWithTraitCollection:view.traitCollection];
+        if ([resolved getRed:&r green:&g blue:&b alpha:&a] && g > r + 0.04 && g > b) {
+            color = [UIColor colorWithRed:0.18 green:0.18 blue:0.19 alpha:0.9];
         }
     }
     if (color && WCDContainsRichText(view)) {
@@ -1689,7 +1712,8 @@ static void WCDHookShapeSetFillColor(id self, SEL selector, CGColorRef color) {
 // recolor the whole bitmap blue, preserving alpha.
 static UIImage *WCDBlueTintedIfGreen(UIImage *image) {
     if (!image || !image.CGImage) return image;
-    BOOL big = image.size.width >= 100 && image.size.height >= 40;
+    BOOL big = image.size.width >= 120 && image.size.width <= 220 &&
+               image.size.height >= 60 && image.size.height <= 110;
     BOOL tail = image.size.width >= 8 && image.size.width <= 32 &&
                 image.size.height >= 4 && image.size.height <= 20;
     if (!big && !tail) return image;
@@ -1713,6 +1737,70 @@ static IMP WCDOriginalImageViewSetImage;
 static void WCDHookImageViewSetImage(id self, SEL selector, UIImage *image) {
     image = WCDBlueTintedIfGreen(image);
     ((void (*)(id, SEL, id))WCDOriginalImageViewSetImage)(self, selector, image);
+}
+
+// Tab bar: hide labels, center icons.
+static void WCDCenterTabIcons(UIView *view) {
+    for (UIView *sub in view.subviews) {
+        if ([sub isKindOfClass:UILabel.class]) sub.hidden = YES;
+        if ([NSStringFromClass(sub.class) isEqualToString:@"MMWebImageView"]) {
+            CGRect f = sub.frame;
+            f.origin.y = (54.0 - f.size.height) / 2.0;
+            sub.frame = f;
+        }
+        WCDCenterTabIcons(sub);
+    }
+}
+
+static IMP WCDOriginalTabItemLayout;
+static void WCDHookTabItemLayout(id self, SEL selector) {
+    ((void (*)(id, SEL))WCDOriginalTabItemLayout)(self, selector);
+    WCDCenterTabIcons((UIView *)self);
+}
+
+// Session list hover: dark grey instead of green, dark mode only;
+// light mode keeps WeChat's original green.
+static IMP WCDOriginalCursorInit;
+static id WCDHookCursorInit(id self, SEL selector, int type, float height, UIColor *color) {
+    return ((id (*)(id, SEL, int, float, UIColor *))WCDOriginalCursorInit)(
+        self, selector, type, height,
+        [UIColor colorWithRed:0 green:87 / 255.0 blue:217 / 255.0 alpha:1.0]);
+}
+static IMP WCDOriginalSetCursorColor;
+static void WCDHookSetCursorColor(id self, SEL selector, UIColor *color) {
+    ((void (*)(id, SEL, UIColor *))WCDOriginalSetCursorColor)(
+        self, selector,
+        [UIColor colorWithRed:0 green:87 / 255.0 blue:217 / 255.0 alpha:1.0]);
+    [(UIView *)self setNeedsDisplay];
+}
+
+static IMP WCDOriginalCoverSetCursorColor;
+static void WCDHookCoverSetCursorColor(id self, SEL selector, UIColor *color) {
+    ((void (*)(id, SEL, UIColor *))WCDOriginalCoverSetCursorColor)(
+        self, selector,
+        [UIColor colorWithRed:0 green:87 / 255.0 blue:217 / 255.0 alpha:1.0]);
+}
+
+// Appearance switch without restart: cached bubble images are keyed by
+// dark/light, but visible cells never re-render until layout. On trait
+// change, force relayout of chat cells so they pick the new appearance.
+static void WCDInvalidateAppearance(UIView *view) {
+    NSString *name = NSStringFromClass(view.class);
+    if ([name isEqualToString:@"ChatTableViewCell"] ||
+        [name isEqualToString:@"NewMainFrameCell"]) {
+        [view setNeedsLayout];
+        [view layoutIfNeeded];
+    }
+    for (UIView *sub in view.subviews) WCDInvalidateAppearance(sub);
+}
+static IMP WCDOriginalWindowTraitChange;
+static void WCDHookWindowTraitChange(id self, SEL selector, UITraitCollection *previous) {
+    ((void (*)(id, SEL, UITraitCollection *))WCDOriginalWindowTraitChange)(self, selector, previous);
+    if (previous.userInterfaceStyle != [(UIView *)self traitCollection].userInterfaceStyle) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            WCDInvalidateAppearance((UIView *)self);
+        });
+    }
 }
 
 static unsigned WCDInstallTransparentPillHooks(void) {
@@ -1759,6 +1847,30 @@ static unsigned WCDInstallTransparentPillHooks(void) {
     installed += WCDInstallMethod(UIVisualEffectView.class, @selector(setHidden:),
                                   (IMP)WCDHookEffectSetHidden, &WCDOriginalEffectSetHidden,
                                   @encode(void), 3, @encode(BOOL));
+    Class cursor = NSClassFromString(@"MMCursorView");
+    if (cursor) {
+        installed += WCDInstallMethod(cursor, NSSelectorFromString(@"initWithCursorType:andHeight:andCursorColor:"),
+                                      (IMP)WCDHookCursorInit, &WCDOriginalCursorInit,
+                                      @encode(id), 5, NULL);
+        installed += WCDInstallMethod(cursor, NSSelectorFromString(@"setCursorColor:"),
+                                      (IMP)WCDHookSetCursorColor, &WCDOriginalSetCursorColor,
+                                      @encode(void), 3, @encode(id));
+    }
+    Class cover = NSClassFromString(@"MMRichTextCoverView");
+    if (cover) {
+        installed += WCDInstallMethod(cover, NSSelectorFromString(@"setCursorColor:"),
+                                      (IMP)WCDHookCoverSetCursorColor, &WCDOriginalCoverSetCursorColor,
+                                      @encode(void), 3, @encode(id));
+    }
+    installed += WCDInstallMethod(UIWindow.class, @selector(traitCollectionDidChange:),
+                                  (IMP)WCDHookWindowTraitChange, &WCDOriginalWindowTraitChange,
+                                  @encode(void), 3, @encode(id));
+    Class tabItem = NSClassFromString(@"WCLiquidGlassTabBarItemContentView");
+    if (tabItem) {
+        installed += WCDInstallMethod(tabItem, @selector(layoutSubviews),
+                                      (IMP)WCDHookTabItemLayout, &WCDOriginalTabItemLayout,
+                                      @encode(void), 2, NULL);
+    }
     Class location = NSClassFromString(@"LocationMessageCellView");
     if (location) {
         installed += WCDInstallMethod(location, @selector(layoutSubviews),
@@ -3200,13 +3312,14 @@ static void WCDHookMenuRemove(id self, SEL selector) {
     objc_setAssociatedObject(panel, &WCDMenuClosingKey, @YES,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     panel.userInteractionEnabled = NO;
-    [UIView animateWithDuration:0.22 delay:0
-        options:UIViewAnimationOptionCurveEaseIn
+    [UIView animateWithDuration:0.38 delay:0
+        usingSpringWithDamping:0.72 initialSpringVelocity:0.6
+        options:0
         animations:^{
             panel.alpha = 0;
             panel.transform = CGAffineTransformConcat(
-                CGAffineTransformMakeScale(0.9, 0.9),
-                CGAffineTransformMakeTranslation(0, -6));
+                CGAffineTransformMakeScale(0.85, 0.85),
+                CGAffineTransformMakeTranslation(0, -8));
         } completion:^(BOOL finished) {
             ((void (*)(id, SEL))WCDOriginalMenuRemove)(self, selector);
             panel.alpha = 1;
@@ -3229,12 +3342,13 @@ static void WCDHookMenuSetAlpha(id self, SEL selector, CGFloat alpha) {
         !objc_getAssociatedObject(panel, &WCDMenuClosingKey)) {
         objc_setAssociatedObject(panel, &WCDMenuClosingKey, @YES,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [UIView animateWithDuration:0.22 delay:0
-            options:UIViewAnimationOptionCurveEaseIn
+        [UIView animateWithDuration:0.38 delay:0
+            usingSpringWithDamping:0.72 initialSpringVelocity:0.6
+            options:0
             animations:^{
                 panel.transform = CGAffineTransformConcat(
-                    CGAffineTransformMakeScale(0.9, 0.9),
-                    CGAffineTransformMakeTranslation(0, -6));
+                    CGAffineTransformMakeScale(0.85, 0.85),
+                    CGAffineTransformMakeTranslation(0, -8));
             } completion:nil];
     }
     ((void (*)(id, SEL, CGFloat))WCDOriginalMenuSetAlpha)(self, selector, alpha);
