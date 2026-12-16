@@ -1269,7 +1269,28 @@ static BOOL WCDCellContainsClass(UIView *view, NSString *name) {
     return NO;
 }
 
+static UIView *WCDFindReceiverAvatarInCell(UIView *view) {
+    for (UIView *sub in view.subviews) {
+        if ([NSStringFromClass(sub.class) rangeOfString:@"HeadImage"].location != NSNotFound) {
+            return sub.frame.origin.x <= 100 ? sub : nil;
+        }
+        UIView *r = WCDFindReceiverAvatarInCell(sub);
+        if (r) return r;
+    }
+    return nil;
+}
+
 static void WCDMoveSenderAvatarToTail(UIView *view) {
+    // Cell reuse: a cell that was sender (avatar moved to bottom) can be
+    // reused for a receiver image; WeChat does not reset avatar y.
+    UIView *receiver = WCDFindReceiverAvatarInCell(view);
+    if (receiver) {
+        if (receiver.frame.origin.y != 2.0) {
+            receiver.frame = CGRectMake(receiver.frame.origin.x, 2.0,
+                                        receiver.frame.size.width, receiver.frame.size.height);
+        }
+        return;
+    }
     // Voice cells: transcription expands the container, avatar must
     // stay at the top like the receiver side.
     if (WCDCellContainsClass(view, @"VoiceMessageCellView")) {
@@ -1626,8 +1647,8 @@ static void WCDHookViewSetBackgroundColor(id self, SEL selector, id color) {
             g > 0.55 && r < 0.35 && b < 0.5 &&
             ((view.bounds.size.width >= 120 && view.bounds.size.width <= 220 &&
               view.bounds.size.height >= 60 && view.bounds.size.height <= 110) ||
-             (view.bounds.size.width >= 8 && view.bounds.size.width <= 32 &&
-              view.bounds.size.height >= 4 && view.bounds.size.height <= 20))) {
+             (view.bounds.size.width >= 8 && view.bounds.size.width <= 24 &&
+              view.bounds.size.height >= 4 && view.bounds.size.height <= 12))) {
             color = [UIColor colorWithRed:0 green:145 / 255.0 blue:1.0 alpha:a];
         }
     }
@@ -1700,7 +1721,8 @@ static void WCDHookShapeSetFillColor(id self, SEL selector, CGColorRef color) {
         size_t n = CGColorGetNumberOfComponents(color);
         if (n >= 3 && c[1] > 0.55 && c[0] < 0.35 && c[2] < 0.5) {
             CAShapeLayer *layer = (CAShapeLayer *)self;
-            if (layer.bounds.size.width > 8) {
+            if (layer.bounds.size.width >= 8 && layer.bounds.size.width <= 24 &&
+                layer.bounds.size.height >= 4 && layer.bounds.size.height <= 12) {
                 color = [UIColor colorWithRed:0 green:145 / 255.0 blue:1.0 alpha:(n >= 4 ? c[3] : 1.0)].CGColor;
             }
         }
@@ -1714,8 +1736,8 @@ static UIImage *WCDBlueTintedIfGreen(UIImage *image) {
     if (!image || !image.CGImage) return image;
     BOOL big = image.size.width >= 120 && image.size.width <= 220 &&
                image.size.height >= 60 && image.size.height <= 110;
-    BOOL tail = image.size.width >= 8 && image.size.width <= 32 &&
-                image.size.height >= 4 && image.size.height <= 20;
+    BOOL tail = image.size.width >= 8 && image.size.width <= 24 &&
+                image.size.height >= 4 && image.size.height <= 12;
     if (!big && !tail) return image;
     CGFloat r, g, b;
     WCDAvgColorOfImage(image, &r, &g, &b);
